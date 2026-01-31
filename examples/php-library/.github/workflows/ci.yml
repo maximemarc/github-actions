@@ -1,0 +1,28 @@
+# =============================================================================
+# Exemple: Projet PHP simple (sans Symfony)
+# =============================================================================
+# Copiez ce fichier dans votre projet: .github/workflows/ci.yml
+# Adaptez le repository owner selon votre organisation
+# =============================================================================
+
+name: CI - PHP Library
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  ci:
+    uses: maxime/github-actions/.github/workflows/reusable-php-symfony.yml@main
+    with:
+      php-version: '8.3'
+      run-phpstan: true
+      run-cs-fixer: true
+      run-phpunit: true
+      run-security-check: true
+      run-psalm: true               # Psalm en plus de PHPStan
+      phpstan-level: '8'            # Niveau strict
+      test-coverage: true
+      database-setup: false         # Pas de base de données

@@ -1,0 +1,241 @@
+name: Go CI
+
+on:
+  workflow_call:
+    inputs:
+      go-version:
+        description: 'Go version to use'
+        required: false
+        type: string
+        default: '1.22'
+      working-directory:
+        description: 'Working directory for the project'
+        required: false
+        type: string
+        default: '.'
+      run-lint:
+        description: 'Run golangci-lint'
+        required: false
+        type: boolean
+        default: true
+      run-tests:
+        description: 'Run go test'
+        required: false
+        type: boolean
+        default: true
+      run-build:
+        description: 'Run go build'
+        required: false
+        type: boolean
+        default: true
+      run-security:
+        description: 'Run gosec security scanner'
+        required: false
+        type: boolean
+        default: true
+      test-coverage:
+        description: 'Generate test coverage report'
+        required: false
+        type: boolean
+        default: false
+      test-race:
+        description: 'Run tests with race detector'
+        required: false
+        type: boolean
+        default: true
+      golangci-lint-version:
+        description: 'golangci-lint version'
+        required: false
+        type: string
+        default: 'v1.55'
+      build-targets:
+        description: 'Build targets (comma-separated: linux/amd64,darwin/arm64)'
+        required: false
+        type: string
+        default: 'linux/amd64'
+
+jobs:
+  setup:
+    name: Setup & Verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Download dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: go mod download
+
+      - name: Verify dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: go mod verify
+
+      - name: Check go.mod tidy
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum || (echo "::error::go.mod or go.sum is not tidy. Run 'go mod tidy'" && exit 1)
+
+  lint:
+    name: Lint (golangci-lint)
+    needs: setup
+    if: inputs.run-lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v4
+        with:
+          version: ${{ inputs.golangci-lint-version }}
+          working-directory: ${{ inputs.working-directory }}
+          args: --timeout=5m
+
+  test:
+    name: Tests
+    needs: setup
+    if: inputs.run-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Run tests
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          RACE_FLAG=""
+          COVERAGE_FLAG=""
+          
+          if [ "${{ inputs.test-race }}" = "true" ]; then
+            RACE_FLAG="-race"
+          fi
+          
+          if [ "${{ inputs.test-coverage }}" = "true" ]; then
+            COVERAGE_FLAG="-coverprofile=coverage.out -covermode=atomic"
+          fi
+          
+          go test $RACE_FLAG $COVERAGE_FLAG -v ./...
+
+      - name: Generate coverage report
+        if: inputs.test-coverage
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          go tool cover -html=coverage.out -o coverage.html
+          go tool cover -func=coverage.out
+
+      - name: Upload coverage
+        if: inputs.test-coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            ${{ inputs.working-directory }}/coverage.out
+            ${{ inputs.working-directory }}/coverage.html
+          retention-days: 7
+
+  build:
+    name: Build
+    needs: [setup, lint]
+    if: |
+      always() &&
+      inputs.run-build &&
+      (needs.lint.result == 'success' || needs.lint.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Build for multiple targets
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          mkdir -p dist
+          IFS=',' read -ra TARGETS <<< "${{ inputs.build-targets }}"
+          for target in "${TARGETS[@]}"; do
+            GOOS=$(echo $target | cut -d'/' -f1)
+            GOARCH=$(echo $target | cut -d'/' -f2)
+            OUTPUT="dist/app-${GOOS}-${GOARCH}"
+            if [ "$GOOS" = "windows" ]; then
+              OUTPUT="${OUTPUT}.exe"
+            fi
+            echo "Building for $GOOS/$GOARCH..."
+            CGO_ENABLED=0 GOOS=$GOOS GOARCH=$GOARCH go build -ldflags="-s -w" -o $OUTPUT .
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: ${{ inputs.working-directory }}/dist/
+          retention-days: 7
+
+  security:
+    name: Security (gosec)
+    needs: setup
+    if: inputs.run-security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Run gosec
+        uses: securego/gosec@master
+        with:
+          args: '-fmt sarif -out results.sarif -exclude-dir=vendor ./...'
+        continue-on-error: true
+
+      - name: Upload SARIF file
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: results.sarif
+        continue-on-error: true
+
+  vulnerability-check:
+    name: Vulnerability Check
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - name: Run govulncheck
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./... || true

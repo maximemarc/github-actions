@@ -1,0 +1,64 @@
+# =============================================================================
+# Exemple: Projet Full-Stack (Frontend React + Backend Symfony)
+# =============================================================================
+# Copiez ce fichier dans votre projet: .github/workflows/ci.yml
+# Adaptez le repository owner selon votre organisation
+# =============================================================================
+
+name: CI - Full Stack App
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  # ============================================
+  # Frontend CI (React/TypeScript)
+  # ============================================
+  frontend:
+    uses: maxime/github-actions/.github/workflows/reusable-js-ts.yml@main
+    with:
+      node-version: '20'
+      package-manager: 'npm'
+      working-directory: 'frontend'
+      run-lint: true
+      run-typecheck: true
+      run-tests: true
+      run-build: true
+      run-security-audit: true
+
+  # ============================================
+  # Backend CI (Symfony/PHP)
+  # ============================================
+  backend:
+    uses: maxime/github-actions/.github/workflows/reusable-php-symfony.yml@main
+    with:
+      php-version: '8.2'
+      working-directory: 'backend'
+      run-phpstan: true
+      run-cs-fixer: true
+      run-phpunit: true
+      run-security-check: true
+      phpstan-level: '6'
+      database-setup: true
+    secrets:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+  # ============================================
+  # Final status check
+  # ============================================
+  ci-complete:
+    name: CI Complete
+    needs: [frontend, backend]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Check all jobs status
+        run: |
+          if [ "${{ needs.frontend.result }}" = "failure" ] || [ "${{ needs.backend.result }}" = "failure" ]; then
+            echo "❌ CI failed"
+            exit 1
+          fi
+          echo "✅ All CI checks passed!"

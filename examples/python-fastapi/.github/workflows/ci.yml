@@ -1,0 +1,24 @@
+# =============================================================================
+# Exemple: API Python avec FastAPI
+# =============================================================================
+
+name: CI/CD - Python FastAPI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  ci:
+    uses: maxime/github-actions/.github/workflows/reusable-python.yml@main
+    with:
+      python-version: '3.11'
+      use-poetry: true
+      run-lint: true
+      run-format: true
+      run-typecheck: true
+      run-tests: true
+      run-security: true
+      test-coverage: true

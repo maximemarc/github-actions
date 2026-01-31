@@ -1,0 +1,362 @@
+name: SSH/Server CD
+
+on:
+  workflow_call:
+    inputs:
+      host:
+        description: 'Server hostname or IP'
+        required: true
+        type: string
+      user:
+        description: 'SSH username'
+        required: true
+        type: string
+      port:
+        description: 'SSH port'
+        required: false
+        type: string
+        default: '22'
+      deploy-path:
+        description: 'Deployment path on server'
+        required: true
+        type: string
+      working-directory:
+        description: 'Local working directory'
+        required: false
+        type: string
+        default: '.'
+      strategy:
+        description: 'Deployment strategy (rsync, git-pull, docker-compose, symfony)'
+        required: false
+        type: string
+        default: 'rsync'
+      
+      # Rsync options
+      rsync-exclude:
+        description: 'Files/folders to exclude (newline separated)'
+        required: false
+        type: string
+        default: |
+          .git
+          .github
+          node_modules
+          vendor
+          .env
+          .env.local
+      rsync-delete:
+        description: 'Delete files on server that are not in source'
+        required: false
+        type: boolean
+        default: false
+      
+      # Git pull options
+      branch:
+        description: 'Git branch to pull'
+        required: false
+        type: string
+        default: 'main'
+      
+      # Symfony/PHP options
+      php-version:
+        description: 'PHP version on server (for composer)'
+        required: false
+        type: string
+        default: '8.2'
+      run-migrations:
+        description: 'Run database migrations'
+        required: false
+        type: boolean
+        default: false
+      clear-cache:
+        description: 'Clear application cache'
+        required: false
+        type: boolean
+        default: true
+      symfony-env:
+        description: 'Symfony environment'
+        required: false
+        type: string
+        default: 'prod'
+      
+      # Docker Compose options
+      compose-file:
+        description: 'Docker Compose file path'
+        required: false
+        type: string
+        default: 'docker-compose.yml'
+      compose-service:
+        description: 'Service to restart (empty for all)'
+        required: false
+        type: string
+        default: ''
+      
+      # General options
+      pre-deploy-command:
+        description: 'Command to run before deployment'
+        required: false
+        type: string
+        default: ''
+      post-deploy-command:
+        description: 'Command to run after deployment'
+        required: false
+        type: string
+        default: ''
+      backup-before-deploy:
+        description: 'Create backup before deployment'
+        required: false
+        type: boolean
+        default: false
+      health-check-url:
+        description: 'URL to check after deployment'
+        required: false
+        type: string
+        default: ''
+      notification-webhook:
+        description: 'Webhook URL for notifications (Slack, Discord, etc.)'
+        required: false
+        type: string
+        default: ''
+
+    secrets:
+      SSH_PRIVATE_KEY:
+        required: true
+        description: 'SSH private key for authentication'
+      SSH_KNOWN_HOSTS:
+        required: false
+        description: 'SSH known hosts content'
+      ENV_FILE:
+        required: false
+        description: 'Contents of .env file to deploy'
+
+    outputs:
+      deployed-at:
+        description: 'Deployment timestamp'
+        value: ${{ jobs.deploy.outputs.timestamp }}
+
+jobs:
+  deploy:
+    name: Deploy via SSH
+    runs-on: ubuntu-latest
+    outputs:
+      timestamp: ${{ steps.timestamp.outputs.time }}
+    environment:
+      name: production
+      url: ${{ inputs.health-check-url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          
+          if [ -n "${{ secrets.SSH_KNOWN_HOSTS }}" ]; then
+            echo "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p ${{ inputs.port }} -H ${{ inputs.host }} >> ~/.ssh/known_hosts 2>/dev/null
+          fi
+
+      - name: Test SSH connection
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} -o StrictHostKeyChecking=no ${{ inputs.user }}@${{ inputs.host }} "echo 'SSH connection successful'"
+
+      - name: Get deployment timestamp
+        id: timestamp
+        run: echo "time=$(date -u +%Y%m%d%H%M%S)" >> $GITHUB_OUTPUT
+
+      - name: Create backup
+        if: inputs.backup-before-deploy
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          if [ -d "${{ inputs.deploy-path }}" ]; then
+            BACKUP_PATH="${{ inputs.deploy-path }}_backup_$(date +%Y%m%d%H%M%S)"
+            cp -r ${{ inputs.deploy-path }} $BACKUP_PATH
+            echo "Backup created at $BACKUP_PATH"
+            # Keep only last 3 backups
+            ls -dt ${{ inputs.deploy-path }}_backup_* 2>/dev/null | tail -n +4 | xargs rm -rf 2>/dev/null || true
+          fi
+          ENDSSH
+
+      - name: Run pre-deploy command
+        if: inputs.pre-deploy-command != ''
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          cd ${{ inputs.deploy-path }} 2>/dev/null || true
+          ${{ inputs.pre-deploy-command }}
+          ENDSSH
+
+      # ==================== Rsync Strategy ====================
+      - name: Deploy with rsync
+        if: inputs.strategy == 'rsync'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          # Create exclude file
+          cat << 'EOF' > /tmp/rsync-exclude.txt
+          ${{ inputs.rsync-exclude }}
+          EOF
+          
+          rsync -avz --progress \
+            -e "ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }}" \
+            --exclude-from=/tmp/rsync-exclude.txt \
+            ${{ inputs.rsync-delete && '--delete' || '' }} \
+            ./ ${{ inputs.user }}@${{ inputs.host }}:${{ inputs.deploy-path }}/
+
+      # ==================== Git Pull Strategy ====================
+      - name: Deploy with git pull
+        if: inputs.strategy == 'git-pull'
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          cd ${{ inputs.deploy-path }}
+          git fetch origin
+          git checkout ${{ inputs.branch }}
+          git pull origin ${{ inputs.branch }}
+          ENDSSH
+
+      # ==================== Docker Compose Strategy ====================
+      - name: Deploy with docker-compose
+        if: inputs.strategy == 'docker-compose'
+        run: |
+          # First sync files if needed
+          rsync -avz --progress \
+            -e "ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }}" \
+            --exclude '.git' \
+            --exclude 'node_modules' \
+            ./ ${{ inputs.user }}@${{ inputs.host }}:${{ inputs.deploy-path }}/
+          
+          # Then run docker-compose
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          cd ${{ inputs.deploy-path }}
+          docker compose -f ${{ inputs.compose-file }} pull ${{ inputs.compose-service }}
+          docker compose -f ${{ inputs.compose-file }} up -d ${{ inputs.compose-service }}
+          docker compose -f ${{ inputs.compose-file }} ps
+          ENDSSH
+
+      # ==================== Symfony Strategy ====================
+      - name: Deploy Symfony application
+        if: inputs.strategy == 'symfony'
+        run: |
+          # Create exclude file for Symfony
+          cat << 'EOF' > /tmp/rsync-exclude.txt
+          .git
+          .github
+          node_modules
+          var/cache
+          var/log
+          var/sessions
+          .env.local
+          .env.*.local
+          public/uploads
+          EOF
+          
+          rsync -avz --progress \
+            -e "ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }}" \
+            --exclude-from=/tmp/rsync-exclude.txt \
+            ${{ inputs.working-directory }}/ ${{ inputs.user }}@${{ inputs.host }}:${{ inputs.deploy-path }}/
+
+      - name: Deploy .env file
+        if: secrets.ENV_FILE != '' && (inputs.strategy == 'symfony' || inputs.strategy == 'rsync')
+        run: |
+          echo "${{ secrets.ENV_FILE }}" | ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} "cat > ${{ inputs.deploy-path }}/.env.local"
+
+      - name: Symfony post-deploy tasks
+        if: inputs.strategy == 'symfony'
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          cd ${{ inputs.deploy-path }}
+          export APP_ENV=${{ inputs.symfony-env }}
+          
+          # Install dependencies
+          composer install --no-dev --optimize-autoloader --no-interaction
+          
+          # Clear and warmup cache
+          if [ "${{ inputs.clear-cache }}" = "true" ]; then
+            php bin/console cache:clear --env=${{ inputs.symfony-env }}
+            php bin/console cache:warmup --env=${{ inputs.symfony-env }}
+          fi
+          
+          # Run migrations
+          if [ "${{ inputs.run-migrations }}" = "true" ]; then
+            php bin/console doctrine:migrations:migrate --no-interaction --env=${{ inputs.symfony-env }}
+          fi
+          
+          # Set permissions
+          chmod -R 775 var/
+          
+          # Dump assets if using Webpack Encore
+          if [ -f "package.json" ] && grep -q "encore" package.json; then
+            npm install --production=false
+            npm run build
+          fi
+          ENDSSH
+
+      - name: Run post-deploy command
+        if: inputs.post-deploy-command != ''
+        run: |
+          ssh -i ~/.ssh/deploy_key -p ${{ inputs.port }} ${{ inputs.user }}@${{ inputs.host }} << 'ENDSSH'
+          cd ${{ inputs.deploy-path }}
+          ${{ inputs.post-deploy-command }}
+          ENDSSH
+
+      - name: Health check
+        if: inputs.health-check-url != ''
+        run: |
+          echo "Waiting for application to start..."
+          sleep 10
+          
+          for i in {1..5}; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${{ inputs.health-check-url }}" || echo "000")
+            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "301" ] || [ "$HTTP_CODE" = "302" ]; then
+              echo "✅ Health check passed (HTTP $HTTP_CODE)"
+              exit 0
+            fi
+            echo "Attempt $i: HTTP $HTTP_CODE, retrying..."
+            sleep 5
+          done
+          
+          echo "❌ Health check failed"
+          exit 1
+
+      - name: Send notification
+        if: always() && inputs.notification-webhook != ''
+        run: |
+          STATUS="${{ job.status }}"
+          if [ "$STATUS" = "success" ]; then
+            EMOJI="✅"
+            COLOR="good"
+          else
+            EMOJI="❌"
+            COLOR="danger"
+          fi
+          
+          curl -X POST "${{ inputs.notification-webhook }}" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"text\": \"$EMOJI Deployment to ${{ inputs.host }} - $STATUS\",
+              \"attachments\": [{
+                \"color\": \"$COLOR\",
+                \"fields\": [
+                  {\"title\": \"Repository\", \"value\": \"${{ github.repository }}\", \"short\": true},
+                  {\"title\": \"Branch\", \"value\": \"${{ github.ref_name }}\", \"short\": true},
+                  {\"title\": \"Commit\", \"value\": \"${{ github.sha }}\", \"short\": true},
+                  {\"title\": \"Triggered by\", \"value\": \"${{ github.actor }}\", \"short\": true}
+                ]
+              }]
+            }" || true
+
+      - name: Deployment summary
+        run: |
+          echo "## 🚀 SSH Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Server:** ${{ inputs.user }}@${{ inputs.host }}:${{ inputs.port }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Path:** ${{ inputs.deploy-path }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Strategy:** ${{ inputs.strategy }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Timestamp:** $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_STEP_SUMMARY
+          if [ -n "${{ inputs.health-check-url }}" ]; then
+            echo "**URL:** ${{ inputs.health-check-url }}" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

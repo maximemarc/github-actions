@@ -1,0 +1,443 @@
+name: PHP/Symfony CI
+
+on:
+  workflow_call:
+    inputs:
+      php-version:
+        description: 'PHP version to use'
+        required: false
+        type: string
+        default: '8.2'
+      working-directory:
+        description: 'Working directory for the project'
+        required: false
+        type: string
+        default: '.'
+      run-phpstan:
+        description: 'Run PHPStan static analysis'
+        required: false
+        type: boolean
+        default: true
+      run-cs-fixer:
+        description: 'Run PHP-CS-Fixer'
+        required: false
+        type: boolean
+        default: true
+      run-phpunit:
+        description: 'Run PHPUnit tests'
+        required: false
+        type: boolean
+        default: true
+      run-security-check:
+        description: 'Run security vulnerability check'
+        required: false
+        type: boolean
+        default: true
+      run-psalm:
+        description: 'Run Psalm static analysis'
+        required: false
+        type: boolean
+        default: false
+      phpstan-level:
+        description: 'PHPStan analysis level (0-9)'
+        required: false
+        type: string
+        default: '5'
+      test-coverage:
+        description: 'Generate test coverage report'
+        required: false
+        type: boolean
+        default: false
+      database-setup:
+        description: 'Setup test database (MySQL)'
+        required: false
+        type: boolean
+        default: false
+      symfony-env:
+        description: 'Symfony environment'
+        required: false
+        type: string
+        default: 'test'
+      php-extensions:
+        description: 'Additional PHP extensions (comma-separated)'
+        required: false
+        type: string
+        default: 'mbstring, xml, ctype, iconv, intl, pdo, pdo_mysql, dom, filter, gd, json, opcache, zip, pcntl'
+
+    secrets:
+      DATABASE_URL:
+        required: false
+        description: 'Database connection URL for tests'
+
+jobs:
+  setup:
+    name: Setup & Install
+    runs-on: ubuntu-latest
+    outputs:
+      composer-cache-dir: ${{ steps.composer-cache.outputs.dir }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: ${{ inputs.test-coverage && 'xdebug' || 'none' }}
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Validate composer.json
+        working-directory: ${{ inputs.working-directory }}
+        run: composer validate --strict
+
+  phpstan:
+    name: PHPStan Static Analysis
+    needs: setup
+    if: inputs.run-phpstan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: none
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Restore Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Check if PHPStan config exists
+        id: check-phpstan
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "phpstan.neon" ] || [ -f "phpstan.neon.dist" ]; then
+            echo "has-config=true" >> $GITHUB_OUTPUT
+          else
+            echo "has-config=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run PHPStan
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ "${{ steps.check-phpstan.outputs.has-config }}" = "true" ]; then
+            vendor/bin/phpstan analyse --error-format=github --no-progress
+          else
+            vendor/bin/phpstan analyse src --level=${{ inputs.phpstan-level }} --error-format=github --no-progress
+          fi
+
+  php-cs-fixer:
+    name: PHP CS Fixer
+    needs: setup
+    if: inputs.run-cs-fixer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: none
+          tools: composer:v2, php-cs-fixer
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Restore Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Check if PHP-CS-Fixer config exists
+        id: check-cs-fixer
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f ".php-cs-fixer.php" ] || [ -f ".php-cs-fixer.dist.php" ]; then
+            echo "has-config=true" >> $GITHUB_OUTPUT
+          else
+            echo "has-config=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run PHP CS Fixer (with config)
+        if: steps.check-cs-fixer.outputs.has-config == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "vendor/bin/php-cs-fixer" ]; then
+            vendor/bin/php-cs-fixer fix --dry-run --diff --verbose
+          else
+            php-cs-fixer fix --dry-run --diff --verbose
+          fi
+
+      - name: Run PHP CS Fixer (without config)
+        if: steps.check-cs-fixer.outputs.has-config == 'false'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "vendor/bin/php-cs-fixer" ]; then
+            vendor/bin/php-cs-fixer fix src --dry-run --diff --rules=@Symfony
+          else
+            php-cs-fixer fix src --dry-run --diff --rules=@Symfony
+          fi
+
+  psalm:
+    name: Psalm Static Analysis
+    needs: setup
+    if: inputs.run-psalm
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: none
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Restore Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Run Psalm
+        working-directory: ${{ inputs.working-directory }}
+        run: vendor/bin/psalm --output-format=github --no-progress
+
+  phpunit:
+    name: PHPUnit Tests
+    needs: setup
+    if: inputs.run-phpunit
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: ${{ inputs.database-setup && 'mysql:8.0' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: test_db
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: ${{ inputs.test-coverage && 'xdebug' || 'none' }}
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Restore Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Setup database
+        if: inputs.database-setup
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          APP_ENV: ${{ inputs.symfony-env }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL || 'mysql://root:root@127.0.0.1:3306/test_db?serverVersion=8.0' }}
+        run: |
+          php bin/console doctrine:database:create --if-not-exists --env=test || true
+          php bin/console doctrine:migrations:migrate --no-interaction --env=test || true
+          php bin/console doctrine:schema:update --force --env=test || true
+
+      - name: Run PHPUnit
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          APP_ENV: ${{ inputs.symfony-env }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL || 'mysql://root:root@127.0.0.1:3306/test_db?serverVersion=8.0' }}
+        run: |
+          if [ "${{ inputs.test-coverage }}" = "true" ]; then
+            vendor/bin/phpunit --coverage-clover coverage.xml --coverage-html coverage-html
+          else
+            vendor/bin/phpunit
+          fi
+
+      - name: Upload coverage report
+        if: inputs.test-coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            ${{ inputs.working-directory }}/coverage.xml
+            ${{ inputs.working-directory }}/coverage-html
+          retention-days: 7
+
+  security-check:
+    name: Security Vulnerability Check
+    needs: setup
+    if: inputs.run-security-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          tools: composer:v2
+
+      - name: Check for security vulnerabilities
+        working-directory: ${{ inputs.working-directory }}
+        run: composer audit
+
+  symfony-lint:
+    name: Symfony Linting
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.php-extensions }}
+          coverage: none
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+      - name: Restore Composer cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: ${{ runner.os }}-composer-${{ hashFiles(format('{0}/composer.lock', inputs.working-directory)) }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Check if Symfony project
+        id: check-symfony
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "bin/console" ]; then
+            echo "is-symfony=true" >> $GITHUB_OUTPUT
+          else
+            echo "is-symfony=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Lint Symfony YAML files
+        if: steps.check-symfony.outputs.is-symfony == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        run: php bin/console lint:yaml config --parse-tags || true
+
+      - name: Lint Twig templates
+        if: steps.check-symfony.outputs.is-symfony == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        run: php bin/console lint:twig templates || true
+
+      - name: Lint Symfony container
+        if: steps.check-symfony.outputs.is-symfony == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          APP_ENV: ${{ inputs.symfony-env }}
+        run: php bin/console lint:container || true
+
+      - name: Check Doctrine mapping
+        if: steps.check-symfony.outputs.is-symfony == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          APP_ENV: ${{ inputs.symfony-env }}
+        run: php bin/console doctrine:schema:validate --skip-sync || true
+
+  code-quality:
+    name: Code Quality Check
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check for debug statements
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for debug statements..."
+          if grep -r "dump(\|dd(\|var_dump(\|print_r(\|die(" --include="*.php" src/ 2>/dev/null | grep -v "// @codeCoverageIgnore" | head -20; then
+            echo "::warning::Found debug statements in source files"
+          fi
+
+      - name: Check for TODO/FIXME comments
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for TODO/FIXME comments..."
+          grep -r "TODO\|FIXME\|XXX\|HACK" --include="*.php" src/ 2>/dev/null | head -20 || true

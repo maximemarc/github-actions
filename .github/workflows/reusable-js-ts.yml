@@ -1,0 +1,370 @@
+name: JavaScript/TypeScript CI
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: 'Node.js version to use'
+        required: false
+        type: string
+        default: '20'
+      package-manager:
+        description: 'Package manager (npm, yarn, pnpm)'
+        required: false
+        type: string
+        default: 'npm'
+      working-directory:
+        description: 'Working directory for the project'
+        required: false
+        type: string
+        default: '.'
+      run-lint:
+        description: 'Run ESLint'
+        required: false
+        type: boolean
+        default: true
+      run-typecheck:
+        description: 'Run TypeScript type checking'
+        required: false
+        type: boolean
+        default: true
+      run-tests:
+        description: 'Run tests'
+        required: false
+        type: boolean
+        default: true
+      run-build:
+        description: 'Run build'
+        required: false
+        type: boolean
+        default: true
+      run-security-audit:
+        description: 'Run security audit'
+        required: false
+        type: boolean
+        default: true
+      test-coverage:
+        description: 'Generate test coverage report'
+        required: false
+        type: boolean
+        default: false
+      lint-command:
+        description: 'Custom lint command'
+        required: false
+        type: string
+        default: ''
+      test-command:
+        description: 'Custom test command'
+        required: false
+        type: string
+        default: ''
+      build-command:
+        description: 'Custom build command'
+        required: false
+        type: string
+        default: ''
+      typecheck-command:
+        description: 'Custom typecheck command'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  setup:
+    name: Setup & Install
+    runs-on: ubuntu-latest
+    outputs:
+      cache-key: ${{ steps.cache-key.outputs.key }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Generate cache key
+        id: cache-key
+        run: echo "key=${{ runner.os }}-${{ inputs.package-manager }}-${{ hashFiles(format('{0}/**/package-lock.json', inputs.working-directory), format('{0}/**/yarn.lock', inputs.working-directory), format('{0}/**/pnpm-lock.yaml', inputs.working-directory)) }}" >> $GITHUB_OUTPUT
+
+      - name: Cache node_modules
+        uses: actions/cache@v4
+        id: cache-modules
+        with:
+          path: ${{ inputs.working-directory }}/node_modules
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Install dependencies
+        if: steps.cache-modules.outputs.cache-hit != 'true'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn install --frozen-lockfile
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+  lint:
+    name: Lint (ESLint)
+    needs: setup
+    if: inputs.run-lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Restore node_modules cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.working-directory }}/node_modules
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Run ESLint
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -n "${{ inputs.lint-command }}" ]; then
+            ${{ inputs.lint-command }}
+          elif [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn lint
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm lint
+          else
+            npm run lint
+          fi
+
+  typecheck:
+    name: TypeScript Type Check
+    needs: setup
+    if: inputs.run-typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Restore node_modules cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.working-directory }}/node_modules
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Check if TypeScript config exists
+        id: check-ts
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "tsconfig.json" ]; then
+            echo "has-typescript=true" >> $GITHUB_OUTPUT
+          else
+            echo "has-typescript=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run TypeScript type check
+        if: steps.check-ts.outputs.has-typescript == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -n "${{ inputs.typecheck-command }}" ]; then
+            ${{ inputs.typecheck-command }}
+          elif [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn tsc --noEmit
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm tsc --noEmit
+          else
+            npx tsc --noEmit
+          fi
+
+  test:
+    name: Tests
+    needs: setup
+    if: inputs.run-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Restore node_modules cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.working-directory }}/node_modules
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Run tests
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -n "${{ inputs.test-command }}" ]; then
+            ${{ inputs.test-command }}
+          elif [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn test ${{ inputs.test-coverage && '--coverage' || '' }}
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm test ${{ inputs.test-coverage && '--coverage' || '' }}
+          else
+            npm test ${{ inputs.test-coverage && '-- --coverage' || '' }}
+          fi
+
+      - name: Upload coverage report
+        if: inputs.test-coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: ${{ inputs.working-directory }}/coverage
+          retention-days: 7
+
+  build:
+    name: Build
+    needs: [setup, lint, typecheck]
+    if: |
+      always() &&
+      inputs.run-build &&
+      (needs.lint.result == 'success' || needs.lint.result == 'skipped') &&
+      (needs.typecheck.result == 'success' || needs.typecheck.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Restore node_modules cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ inputs.working-directory }}/node_modules
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Build
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -n "${{ inputs.build-command }}" ]; then
+            ${{ inputs.build-command }}
+          elif [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn build
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm build
+          else
+            npm run build
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          path: |
+            ${{ inputs.working-directory }}/dist
+            ${{ inputs.working-directory }}/build
+            ${{ inputs.working-directory }}/.next
+          retention-days: 7
+          if-no-files-found: ignore
+
+  security-audit:
+    name: Security Audit
+    needs: setup
+    if: inputs.run-security-audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v2
+        with:
+          version: 8
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}
+
+      - name: Run security audit
+        working-directory: ${{ inputs.working-directory }}
+        continue-on-error: true
+        run: |
+          if [ "${{ inputs.package-manager }}" = "yarn" ]; then
+            yarn audit --level moderate || true
+          elif [ "${{ inputs.package-manager }}" = "pnpm" ]; then
+            pnpm audit --audit-level moderate || true
+          else
+            npm audit --audit-level=moderate || true
+          fi
+
+  code-quality:
+    name: Code Quality Check
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check for console.log statements
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for debug statements..."
+          if grep -r "console\.log\|console\.debug" --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" src/ 2>/dev/null | grep -v "// eslint-disable" | grep -v ".test." | grep -v ".spec." | head -20; then
+            echo "::warning::Found console.log statements in source files"
+          fi
+
+      - name: Check for TODO/FIXME comments
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for TODO/FIXME comments..."
+          grep -r "TODO\|FIXME\|XXX\|HACK" --include="*.ts" --include="*.tsx" --include="*.js" --include="*.jsx" . 2>/dev/null | head -20 || true

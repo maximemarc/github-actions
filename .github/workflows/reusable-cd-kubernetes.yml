@@ -1,0 +1,276 @@
+name: Kubernetes CD
+
+on:
+  workflow_call:
+    inputs:
+      cluster-name:
+        description: 'Kubernetes cluster name'
+        required: true
+        type: string
+      namespace:
+        description: 'Kubernetes namespace'
+        required: false
+        type: string
+        default: 'default'
+      deployment-name:
+        description: 'Kubernetes deployment name'
+        required: true
+        type: string
+      image:
+        description: 'Full Docker image URL with tag'
+        required: true
+        type: string
+      manifests-path:
+        description: 'Path to Kubernetes manifests directory'
+        required: false
+        type: string
+        default: 'k8s'
+      use-helm:
+        description: 'Use Helm for deployment'
+        required: false
+        type: boolean
+        default: false
+      helm-chart:
+        description: 'Helm chart path or repository'
+        required: false
+        type: string
+        default: './helm'
+      helm-release:
+        description: 'Helm release name'
+        required: false
+        type: string
+        default: ''
+      helm-values:
+        description: 'Helm values file path'
+        required: false
+        type: string
+        default: ''
+      cloud-provider:
+        description: 'Cloud provider (aws, gcp, azure, digitalocean)'
+        required: false
+        type: string
+        default: 'aws'
+      aws-region:
+        description: 'AWS region (for EKS)'
+        required: false
+        type: string
+        default: 'eu-west-1'
+      rollback-on-failure:
+        description: 'Rollback deployment on failure'
+        required: false
+        type: boolean
+        default: true
+      wait-for-ready:
+        description: 'Wait for deployment to be ready'
+        required: false
+        type: boolean
+        default: true
+      timeout:
+        description: 'Deployment timeout (e.g., 5m, 10m)'
+        required: false
+        type: string
+        default: '5m'
+
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      KUBECONFIG:
+        required: false
+        description: 'Base64 encoded kubeconfig file'
+      GCP_CREDENTIALS:
+        required: false
+        description: 'GCP service account JSON'
+      AZURE_CREDENTIALS:
+        required: false
+        description: 'Azure service principal credentials'
+      DIGITALOCEAN_ACCESS_TOKEN:
+        required: false
+
+jobs:
+  deploy:
+    name: Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    environment: 
+      name: ${{ inputs.namespace }}
+      url: ${{ steps.get-url.outputs.url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: 'latest'
+
+      - name: Setup Helm
+        if: inputs.use-helm
+        uses: azure/setup-helm@v3
+        with:
+          version: 'latest'
+
+      # AWS EKS
+      - name: Configure AWS credentials
+        if: inputs.cloud-provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Update kubeconfig for EKS
+        if: inputs.cloud-provider == 'aws'
+        run: |
+          aws eks update-kubeconfig --name ${{ inputs.cluster-name }} --region ${{ inputs.aws-region }}
+
+      # GCP GKE
+      - name: Authenticate to Google Cloud
+        if: inputs.cloud-provider == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - name: Get GKE credentials
+        if: inputs.cloud-provider == 'gcp'
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ inputs.cluster-name }}
+
+      # Azure AKS
+      - name: Azure Login
+        if: inputs.cloud-provider == 'azure'
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Get AKS credentials
+        if: inputs.cloud-provider == 'azure'
+        run: |
+          az aks get-credentials --resource-group $(echo "${{ inputs.cluster-name }}" | cut -d'/' -f1) --name $(echo "${{ inputs.cluster-name }}" | cut -d'/' -f2)
+
+      # DigitalOcean
+      - name: Install doctl
+        if: inputs.cloud-provider == 'digitalocean'
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+
+      - name: Get DOKS credentials
+        if: inputs.cloud-provider == 'digitalocean'
+        run: |
+          doctl kubernetes cluster kubeconfig save ${{ inputs.cluster-name }}
+
+      # Custom kubeconfig
+      - name: Setup custom kubeconfig
+        if: secrets.KUBECONFIG != ''
+        run: |
+          mkdir -p ~/.kube
+          echo "${{ secrets.KUBECONFIG }}" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Verify cluster connection
+        run: |
+          kubectl cluster-info
+          kubectl get nodes
+
+      - name: Create namespace if not exists
+        run: |
+          kubectl create namespace ${{ inputs.namespace }} --dry-run=client -o yaml | kubectl apply -f -
+
+      # Helm deployment
+      - name: Deploy with Helm
+        if: inputs.use-helm
+        run: |
+          HELM_RELEASE="${{ inputs.helm-release || inputs.deployment-name }}"
+          VALUES_ARG=""
+          if [ -n "${{ inputs.helm-values }}" ]; then
+            VALUES_ARG="-f ${{ inputs.helm-values }}"
+          fi
+          
+          helm upgrade --install $HELM_RELEASE ${{ inputs.helm-chart }} \
+            --namespace ${{ inputs.namespace }} \
+            --set image.tag=$(echo "${{ inputs.image }}" | cut -d':' -f2) \
+            --set image.repository=$(echo "${{ inputs.image }}" | cut -d':' -f1) \
+            $VALUES_ARG \
+            --wait=${{ inputs.wait-for-ready }} \
+            --timeout=${{ inputs.timeout }} \
+            --atomic=${{ inputs.rollback-on-failure }}
+
+      # kubectl deployment
+      - name: Update image in manifests
+        if: ${{ !inputs.use-helm }}
+        run: |
+          if [ -d "${{ inputs.manifests-path }}" ]; then
+            # Replace image placeholder in manifests
+            find ${{ inputs.manifests-path }} -type f -name "*.yaml" -o -name "*.yml" | xargs sed -i "s|IMAGE_PLACEHOLDER|${{ inputs.image }}|g"
+          fi
+
+      - name: Apply Kubernetes manifests
+        if: ${{ !inputs.use-helm }}
+        run: |
+          if [ -d "${{ inputs.manifests-path }}" ]; then
+            kubectl apply -f ${{ inputs.manifests-path }}/ -n ${{ inputs.namespace }}
+          fi
+
+      - name: Update deployment image
+        if: ${{ !inputs.use-helm }}
+        run: |
+          kubectl set image deployment/${{ inputs.deployment-name }} \
+            ${{ inputs.deployment-name }}=${{ inputs.image }} \
+            -n ${{ inputs.namespace }}
+
+      - name: Wait for rollout
+        if: inputs.wait-for-ready
+        run: |
+          kubectl rollout status deployment/${{ inputs.deployment-name }} \
+            -n ${{ inputs.namespace }} \
+            --timeout=${{ inputs.timeout }}
+
+      - name: Rollback on failure
+        if: failure() && inputs.rollback-on-failure
+        run: |
+          echo "Deployment failed, rolling back..."
+          kubectl rollout undo deployment/${{ inputs.deployment-name }} -n ${{ inputs.namespace }}
+          kubectl rollout status deployment/${{ inputs.deployment-name }} -n ${{ inputs.namespace }} --timeout=2m
+
+      - name: Get service URL
+        id: get-url
+        run: |
+          SERVICE_URL=$(kubectl get svc -n ${{ inputs.namespace }} -l app=${{ inputs.deployment-name }} -o jsonpath='{.items[0].status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "")
+          if [ -z "$SERVICE_URL" ]; then
+            SERVICE_URL=$(kubectl get ingress -n ${{ inputs.namespace }} -l app=${{ inputs.deployment-name }} -o jsonpath='{.items[0].spec.rules[0].host}' 2>/dev/null || echo "N/A")
+          fi
+          echo "url=https://$SERVICE_URL" >> $GITHUB_OUTPUT
+
+      - name: Deployment summary
+        run: |
+          echo "## 🚀 Kubernetes Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Cluster:** ${{ inputs.cluster-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Namespace:** ${{ inputs.namespace }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployment:** ${{ inputs.deployment-name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`${{ inputs.image }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Pod Status" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          kubectl get pods -n ${{ inputs.namespace }} -l app=${{ inputs.deployment-name }} >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+  smoke-test:
+    name: Smoke Test
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for service stabilization
+        run: sleep 30
+
+      - name: Health check
+        run: |
+          if [ "${{ needs.deploy.outputs.url }}" != "https://N/A" ] && [ -n "${{ needs.deploy.outputs.url }}" ]; then
+            echo "Running health check against ${{ needs.deploy.outputs.url }}"
+            curl -f -s -o /dev/null -w "%{http_code}" "${{ needs.deploy.outputs.url }}/health" || echo "Health endpoint not available"
+          else
+            echo "No external URL available for smoke test"
+          fi
+        continue-on-error: true

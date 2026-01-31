@@ -1,0 +1,31 @@
+# =============================================================================
+# Exemple: Projet Symfony avec PHP 8.2
+# =============================================================================
+# Copiez ce fichier dans votre projet: .github/workflows/ci.yml
+# Adaptez le repository owner selon votre organisation
+# =============================================================================
+
+name: CI - Symfony API
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  ci:
+    uses: maxime/github-actions/.github/workflows/reusable-php-symfony.yml@main
+    with:
+      php-version: '8.2'
+      run-phpstan: true
+      run-cs-fixer: true
+      run-phpunit: true
+      run-security-check: true
+      run-psalm: false
+      phpstan-level: '6'
+      test-coverage: false
+      database-setup: true          # Active MySQL pour les tests
+      symfony-env: 'test'
+    secrets:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}

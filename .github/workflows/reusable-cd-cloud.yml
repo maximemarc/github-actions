@@ -1,0 +1,299 @@
+name: Cloud CD (AWS/Vercel/Netlify)
+
+on:
+  workflow_call:
+    inputs:
+      provider:
+        description: 'Cloud provider (aws-s3, aws-ecs, aws-lambda, vercel, netlify)'
+        required: true
+        type: string
+      working-directory:
+        description: 'Working directory'
+        required: false
+        type: string
+        default: '.'
+      build-directory:
+        description: 'Directory containing build output'
+        required: false
+        type: string
+        default: 'dist'
+      
+      # AWS Common
+      aws-region:
+        description: 'AWS region'
+        required: false
+        type: string
+        default: 'eu-west-1'
+      
+      # AWS S3
+      s3-bucket:
+        description: 'S3 bucket name'
+        required: false
+        type: string
+      cloudfront-distribution-id:
+        description: 'CloudFront distribution ID for cache invalidation'
+        required: false
+        type: string
+      
+      # AWS ECS
+      ecs-cluster:
+        description: 'ECS cluster name'
+        required: false
+        type: string
+      ecs-service:
+        description: 'ECS service name'
+        required: false
+        type: string
+      task-definition:
+        description: 'Path to task definition JSON or task definition family name'
+        required: false
+        type: string
+      container-name:
+        description: 'Container name in task definition'
+        required: false
+        type: string
+      image:
+        description: 'Docker image URL'
+        required: false
+        type: string
+      
+      # AWS Lambda
+      lambda-function:
+        description: 'Lambda function name'
+        required: false
+        type: string
+      lambda-runtime:
+        description: 'Lambda runtime'
+        required: false
+        type: string
+        default: 'nodejs20.x'
+      
+      # Vercel/Netlify
+      production:
+        description: 'Deploy to production'
+        required: false
+        type: boolean
+        default: false
+      project-id:
+        description: 'Vercel/Netlify project ID'
+        required: false
+        type: string
+      org-id:
+        description: 'Vercel organization ID'
+        required: false
+        type: string
+
+    secrets:
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+      VERCEL_TOKEN:
+        required: false
+      NETLIFY_AUTH_TOKEN:
+        required: false
+      NETLIFY_SITE_ID:
+        required: false
+
+    outputs:
+      url:
+        description: 'Deployment URL'
+        value: ${{ jobs.deploy.outputs.url }}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.provider }}
+    runs-on: ubuntu-latest
+    outputs:
+      url: ${{ steps.deploy-output.outputs.url }}
+    environment:
+      name: ${{ inputs.production && 'production' || 'preview' }}
+      url: ${{ steps.deploy-output.outputs.url }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ==================== AWS S3 ====================
+      - name: Configure AWS credentials
+        if: startsWith(inputs.provider, 'aws-')
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Deploy to S3
+        if: inputs.provider == 'aws-s3'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          aws s3 sync ${{ inputs.build-directory }} s3://${{ inputs.s3-bucket }} \
+            --delete \
+            --cache-control "public, max-age=31536000, immutable" \
+            --exclude "*.html" \
+            --exclude "sw.js" \
+            --exclude "manifest.json"
+          
+          # HTML files with no-cache
+          aws s3 sync ${{ inputs.build-directory }} s3://${{ inputs.s3-bucket }} \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --exclude "*" \
+            --include "*.html" \
+            --include "sw.js" \
+            --include "manifest.json"
+
+      - name: Invalidate CloudFront cache
+        if: inputs.provider == 'aws-s3' && inputs.cloudfront-distribution-id != ''
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ inputs.cloudfront-distribution-id }} \
+            --paths "/*"
+
+      - name: S3 deployment output
+        if: inputs.provider == 'aws-s3'
+        id: s3-output
+        run: |
+          WEBSITE_URL="http://${{ inputs.s3-bucket }}.s3-website.${{ inputs.aws-region }}.amazonaws.com"
+          echo "url=$WEBSITE_URL" >> $GITHUB_OUTPUT
+
+      # ==================== AWS ECS ====================
+      - name: Download task definition
+        if: inputs.provider == 'aws-ecs'
+        run: |
+          if [ -f "${{ inputs.task-definition }}" ]; then
+            cp ${{ inputs.task-definition }} task-definition.json
+          else
+            aws ecs describe-task-definition --task-definition ${{ inputs.task-definition }} --query taskDefinition > task-definition.json
+          fi
+
+      - name: Update task definition with new image
+        if: inputs.provider == 'aws-ecs'
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ inputs.container-name }}
+          image: ${{ inputs.image }}
+
+      - name: Deploy to ECS
+        if: inputs.provider == 'aws-ecs'
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ inputs.ecs-service }}
+          cluster: ${{ inputs.ecs-cluster }}
+          wait-for-service-stability: true
+
+      - name: ECS deployment output
+        if: inputs.provider == 'aws-ecs'
+        id: ecs-output
+        run: |
+          # Get load balancer URL
+          TARGET_GROUP=$(aws ecs describe-services --cluster ${{ inputs.ecs-cluster }} --services ${{ inputs.ecs-service }} --query 'services[0].loadBalancers[0].targetGroupArn' --output text)
+          if [ "$TARGET_GROUP" != "None" ]; then
+            LB_ARN=$(aws elbv2 describe-target-groups --target-group-arns $TARGET_GROUP --query 'TargetGroups[0].LoadBalancerArns[0]' --output text)
+            LB_DNS=$(aws elbv2 describe-load-balancers --load-balancer-arns $LB_ARN --query 'LoadBalancers[0].DNSName' --output text)
+            echo "url=http://$LB_DNS" >> $GITHUB_OUTPUT
+          else
+            echo "url=N/A" >> $GITHUB_OUTPUT
+          fi
+
+      # ==================== AWS Lambda ====================
+      - name: Package Lambda function
+        if: inputs.provider == 'aws-lambda'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          cd ${{ inputs.build-directory }}
+          zip -r ../function.zip .
+
+      - name: Deploy to Lambda
+        if: inputs.provider == 'aws-lambda'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          aws lambda update-function-code \
+            --function-name ${{ inputs.lambda-function }} \
+            --zip-file fileb://function.zip
+          
+          aws lambda wait function-updated \
+            --function-name ${{ inputs.lambda-function }}
+
+      - name: Lambda deployment output
+        if: inputs.provider == 'aws-lambda'
+        id: lambda-output
+        run: |
+          FUNCTION_URL=$(aws lambda get-function-url-config --function-name ${{ inputs.lambda-function }} --query 'FunctionUrl' --output text 2>/dev/null || echo "")
+          if [ -z "$FUNCTION_URL" ] || [ "$FUNCTION_URL" = "None" ]; then
+            FUNCTION_URL="https://${{ inputs.lambda-function }}.${{ inputs.aws-region }}.amazonaws.com"
+          fi
+          echo "url=$FUNCTION_URL" >> $GITHUB_OUTPUT
+
+      # ==================== Vercel ====================
+      - name: Install Vercel CLI
+        if: inputs.provider == 'vercel'
+        run: npm install -g vercel
+
+      - name: Pull Vercel environment
+        if: inputs.provider == 'vercel'
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          vercel pull --yes --environment=${{ inputs.production && 'production' || 'preview' }} --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ inputs.org-id }}
+          VERCEL_PROJECT_ID: ${{ inputs.project-id }}
+
+      - name: Build for Vercel
+        if: inputs.provider == 'vercel'
+        working-directory: ${{ inputs.working-directory }}
+        run: vercel build ${{ inputs.production && '--prod' || '' }} --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ inputs.org-id }}
+          VERCEL_PROJECT_ID: ${{ inputs.project-id }}
+
+      - name: Deploy to Vercel
+        if: inputs.provider == 'vercel'
+        id: vercel-deploy
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          DEPLOYMENT_URL=$(vercel deploy --prebuilt ${{ inputs.production && '--prod' || '' }} --token=${{ secrets.VERCEL_TOKEN }})
+          echo "url=$DEPLOYMENT_URL" >> $GITHUB_OUTPUT
+        env:
+          VERCEL_ORG_ID: ${{ inputs.org-id }}
+          VERCEL_PROJECT_ID: ${{ inputs.project-id }}
+
+      # ==================== Netlify ====================
+      - name: Install Netlify CLI
+        if: inputs.provider == 'netlify'
+        run: npm install -g netlify-cli
+
+      - name: Deploy to Netlify
+        if: inputs.provider == 'netlify'
+        id: netlify-deploy
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          DEPLOY_OUTPUT=$(netlify deploy \
+            --dir=${{ inputs.build-directory }} \
+            --site=${{ secrets.NETLIFY_SITE_ID }} \
+            --auth=${{ secrets.NETLIFY_AUTH_TOKEN }} \
+            ${{ inputs.production && '--prod' || '' }} \
+            --json)
+          
+          if [ "${{ inputs.production }}" = "true" ]; then
+            DEPLOY_URL=$(echo $DEPLOY_OUTPUT | jq -r '.url')
+          else
+            DEPLOY_URL=$(echo $DEPLOY_OUTPUT | jq -r '.deploy_url')
+          fi
+          echo "url=$DEPLOY_URL" >> $GITHUB_OUTPUT
+
+      # ==================== Final Output ====================
+      - name: Set deployment URL
+        id: deploy-output
+        run: |
+          URL="${{ steps.s3-output.outputs.url }}${{ steps.ecs-output.outputs.url }}${{ steps.lambda-output.outputs.url }}${{ steps.vercel-deploy.outputs.url }}${{ steps.netlify-deploy.outputs.url }}"
+          echo "url=$URL" >> $GITHUB_OUTPUT
+
+      - name: Deployment summary
+        run: |
+          echo "## 🚀 Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Provider:** ${{ inputs.provider }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ inputs.production && 'Production' || 'Preview' }}" >> $GITHUB_STEP_SUMMARY
+          echo "**URL:** ${{ steps.deploy-output.outputs.url }}" >> $GITHUB_STEP_SUMMARY

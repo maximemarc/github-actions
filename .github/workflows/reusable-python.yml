@@ -1,0 +1,359 @@
+name: Python CI
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: 'Python version to use'
+        required: false
+        type: string
+        default: '3.11'
+      working-directory:
+        description: 'Working directory for the project'
+        required: false
+        type: string
+        default: '.'
+      run-lint:
+        description: 'Run flake8/ruff linting'
+        required: false
+        type: boolean
+        default: true
+      run-format:
+        description: 'Check code formatting (black/ruff)'
+        required: false
+        type: boolean
+        default: true
+      run-typecheck:
+        description: 'Run mypy type checking'
+        required: false
+        type: boolean
+        default: true
+      run-tests:
+        description: 'Run pytest tests'
+        required: false
+        type: boolean
+        default: true
+      run-security:
+        description: 'Run bandit security check'
+        required: false
+        type: boolean
+        default: true
+      test-coverage:
+        description: 'Generate test coverage report'
+        required: false
+        type: boolean
+        default: false
+      use-poetry:
+        description: 'Use Poetry for dependency management'
+        required: false
+        type: boolean
+        default: false
+      use-uv:
+        description: 'Use uv for faster pip operations'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  setup:
+    name: Setup & Install
+    runs-on: ubuntu-latest
+    outputs:
+      cache-key: ${{ steps.cache-key.outputs.key }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Poetry
+        if: inputs.use-poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Install uv
+        if: inputs.use-uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Generate cache key
+        id: cache-key
+        run: |
+          if [ "${{ inputs.use-poetry }}" = "true" ]; then
+            echo "key=${{ runner.os }}-poetry-${{ hashFiles(format('{0}/poetry.lock', inputs.working-directory)) }}" >> $GITHUB_OUTPUT
+          else
+            echo "key=${{ runner.os }}-pip-${{ hashFiles(format('{0}/requirements*.txt', inputs.working-directory), format('{0}/pyproject.toml', inputs.working-directory)) }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/uv
+            ${{ inputs.working-directory }}/.venv
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Install dependencies (Poetry)
+        if: inputs.use-poetry
+        working-directory: ${{ inputs.working-directory }}
+        run: poetry install --no-interaction
+
+      - name: Install dependencies (uv)
+        if: inputs.use-uv && !inputs.use-poetry
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          uv venv
+          if [ -f "requirements.txt" ]; then
+            uv pip install -r requirements.txt
+          elif [ -f "pyproject.toml" ]; then
+            uv pip install -e ".[dev]" || uv pip install -e .
+          fi
+
+      - name: Install dependencies (pip)
+        if: ${{ !inputs.use-poetry && !inputs.use-uv }}
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f "requirements-dev.txt" ]; then
+            pip install -r requirements-dev.txt
+          elif [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt
+          elif [ -f "pyproject.toml" ]; then
+            pip install -e ".[dev]" || pip install -e .
+          fi
+
+  lint:
+    name: Lint (Ruff/Flake8)
+    needs: setup
+    if: inputs.run-lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install linters
+        run: pip install ruff flake8
+
+      - name: Run Ruff
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "ruff.toml" ] || [ -f "pyproject.toml" ]; then
+            ruff check . --output-format=github
+          else
+            ruff check . --select=E,F,W --output-format=github
+          fi
+        continue-on-error: true
+
+      - name: Run Flake8 (fallback)
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f ".flake8" ] || [ -f "setup.cfg" ]; then
+            flake8 . --format=github || true
+          fi
+
+  format:
+    name: Format Check (Black/Ruff)
+    needs: setup
+    if: inputs.run-format
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install formatters
+        run: pip install black ruff isort
+
+      - name: Check formatting with Ruff
+        working-directory: ${{ inputs.working-directory }}
+        run: ruff format --check . || true
+
+      - name: Check formatting with Black
+        working-directory: ${{ inputs.working-directory }}
+        run: black --check --diff . || true
+
+      - name: Check import sorting
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "pyproject.toml" ] || [ -f ".isort.cfg" ]; then
+            isort --check-only --diff . || true
+          fi
+
+  typecheck:
+    name: Type Check (Mypy)
+    needs: setup
+    if: inputs.run-typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Poetry
+        if: inputs.use-poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ${{ inputs.working-directory }}/.venv
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Install dependencies and mypy
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ "${{ inputs.use-poetry }}" = "true" ]; then
+            poetry install --no-interaction
+            poetry run pip install mypy
+          else
+            pip install mypy
+            if [ -f "requirements.txt" ]; then pip install -r requirements.txt; fi
+          fi
+
+      - name: Run Mypy
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ "${{ inputs.use-poetry }}" = "true" ]; then
+            poetry run mypy . --ignore-missing-imports || true
+          else
+            mypy . --ignore-missing-imports || true
+          fi
+
+  test:
+    name: Tests (Pytest)
+    needs: setup
+    if: inputs.run-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Poetry
+        if: inputs.use-poetry
+        uses: snok/install-poetry@v1
+        with:
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ${{ inputs.working-directory }}/.venv
+          key: ${{ needs.setup.outputs.cache-key }}
+
+      - name: Install dependencies
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ "${{ inputs.use-poetry }}" = "true" ]; then
+            poetry install --no-interaction
+          else
+            pip install pytest pytest-cov pytest-xdist
+            if [ -f "requirements.txt" ]; then pip install -r requirements.txt; fi
+            if [ -f "requirements-dev.txt" ]; then pip install -r requirements-dev.txt; fi
+          fi
+
+      - name: Run tests
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          COVERAGE_ARGS=""
+          if [ "${{ inputs.test-coverage }}" = "true" ]; then
+            COVERAGE_ARGS="--cov=. --cov-report=xml --cov-report=html"
+          fi
+          
+          if [ "${{ inputs.use-poetry }}" = "true" ]; then
+            poetry run pytest -v $COVERAGE_ARGS
+          else
+            pytest -v $COVERAGE_ARGS
+          fi
+
+      - name: Upload coverage report
+        if: inputs.test-coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            ${{ inputs.working-directory }}/coverage.xml
+            ${{ inputs.working-directory }}/htmlcov
+          retention-days: 7
+
+  security:
+    name: Security Check (Bandit)
+    needs: setup
+    if: inputs.run-security
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install Bandit
+        run: pip install bandit[toml] safety
+
+      - name: Run Bandit
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          bandit -r . -f github -ll --exclude .venv,venv,tests,test || true
+
+      - name: Check dependencies for vulnerabilities
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -f "requirements.txt" ]; then
+            pip install -r requirements.txt
+            safety check --full-report || true
+          fi
+
+  code-quality:
+    name: Code Quality Check
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check for debug statements
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for debug statements..."
+          if grep -r "breakpoint()\|pdb\.set_trace()\|import pdb\|print(" --include="*.py" . 2>/dev/null | grep -v "test" | grep -v ".venv" | grep -v "# noqa" | head -20; then
+            echo "::warning::Found debug/print statements in source files"
+          fi
+
+      - name: Check for TODO/FIXME
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          echo "Checking for TODO/FIXME..."
+          grep -r "TODO\|FIXME\|XXX\|HACK" --include="*.py" . 2>/dev/null | grep -v ".venv" | head -20 || true
